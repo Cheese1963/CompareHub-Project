@@ -1,0 +1,134 @@
+/**
+ * Automated Niche Site Launcher (Safe Test Version)
+ * Sequentially clones master repo, injects niche config, pushes to GitHub,
+ * deploys to Vercel, assigns domain (Google Domains = stub).
+ */
+
+import fs from 'fs';
+import path from 'path';
+import { execSync } from 'child_process';
+import fetch from 'node-fetch';
+import dotenv from 'dotenv';
+dotenv.config();
+
+// ==== CONFIG ====
+const MASTER_REPO = process.env.MASTER_REPO; // e.g., git@github.com:you/master-template.git
+const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
+const VERCEL_TOKEN = process.env.VERCEL_TOKEN;
+const NICHES_FILE = './niches.json';
+const BRANDING_DIR = './branding';
+const TEMP_DIR = './temp-sites';
+
+// Ensure temp dir exists
+fs.mkdirSync(TEMP_DIR, { recursive: true });
+
+// ==== HELPER FUNCTIONS ====
+function log(msg) {
+  console.log(`[${new Date().toISOString()}] ${msg}`);
+}
+
+function run(cmd, cwd) {
+  log(`Running: ${cmd}`);
+  execSync(cmd, { stdio: 'inherit', cwd });
+}
+
+async function createGitHubRepo(repoName) {
+  log(`Creating GitHub repo: ${repoName}`);
+  const res = await fetch('https://api.github.com/user/repos', {
+    method: 'POST',
+    headers: {
+      Authorization: `token ${GITHUB_TOKEN}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      name: repoName,
+      private: true
+    })
+  });
+  if (!res.ok) throw new Error(`GitHub repo creation failed: ${await res.text()}`);
+  const data = await res.json();
+  return data.ssh_url; // return SSH clone URL
+}
+
+function copyBranding(nicheName, targetDir) {
+  const srcDir = path.join(BRANDING_DIR, nicheName);
+  if (fs.existsSync(srcDir)) {
+    run(`cp -R "${srcDir}/." "${targetDir}"`);
+    log(`Branding applied for ${nicheName}`);
+  } else {
+    log(`No branding folder found for ${nicheName}, skipping...`);
+  }
+}
+
+function writeEnvLocal(niche, targetDir) {
+  const envContent = `
+AMAZON_TAG=${niche.amazon_tag}
+WALMART_AFFILIATE_ID=${niche.walmart_id}
+TARGET_AFFILIATE_PARAM=${niche.target_param}
+PRODUCT_LIST=${niche.products.join(',')}
+  `.trim();
+  fs.writeFileSync(path.join(targetDir, '.env.local'), envContent);
+}
+
+async function stubRegisterDomain(domain) {
+  log(`[Stub] Would register domain: ${domain} with Google Domains`);
+  // TODO: Replace with real API calls when ready
+}
+
+async function deployToVercel(projectDir, niche) {
+  log(`Deploying ${niche.nicheName} to Vercel...`);
+  // Link project
+  run(`vercel link --confirm --project ${niche.nicheName}`, projectDir);
+  // Deploy
+  run(`vercel --prod --token ${VERCEL_TOKEN} --confirm`, projectDir);
+  // Assign domain
+  const assignRes = await fetch(`https://api.vercel.com/v9/projects/${niche.nicheName}/domains?teamId=`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${VERCEL_TOKEN}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: niche.domain })
+  });
+  if (!assignRes.ok) {
+    log(`⚠️ Domain assignment failed: ${await assignRes.text()}`);
+  } else {
+    log(`✅ Domain ${niche.domain} assigned to ${niche.nicheName}`);
+  }
+}
+
+// ==== MAIN ====
+async function main() {
+  const niches = JSON.parse(fs.readFileSync(NICHES_FILE, 'utf8'));
+
+  for (const niche of niches) {
+    log(`=== Launching niche site: ${niche.nicheName} ===`);
+
+    const nicheDir = path.join(TEMP_DIR, niche.nicheName.replace(/\s+/g, '-'));
+    if (fs.existsSync(nicheDir)) fs.rmSync(nicheDir, { recursive: true, force: true });
+
+    // Clone master repo
+    run(`git clone ${MASTER_REPO} "${nicheDir}"`);
+
+    // Branding
+    copyBranding(niche.nicheName, nicheDir);
+
+    // Env vars
+    writeEnvLocal(niche, nicheDir);
+
+    // Create GitHub repo & push
+    const newRepoUrl = await createGitHubRepo(niche.nicheName.replace(/\s+/g, '-'));
+    run(`git remote set-url origin ${newRepoUrl}`, nicheDir);
+    run(`git add . && git commit -m "Init ${niche.nicheName}" && git push -u origin main`, nicheDir);
+
+    // Stub domain registration
+    await stubRegisterDomain(niche.domain);
+
+    // Deploy to Vercel & assign domain
+    await deployToVercel(nicheDir, niche);
+
+    log(`=== ✅ Finished: ${niche.nicheName} ===`);
+  }
+}
+
+main().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
